@@ -8,7 +8,7 @@ A tiny C++ program, plus a GitHub Actions workflow that publishes a release only
 
 | Name     | Contributions                  |
 | -------- | ------------------------------ |
-| John Doe | All components (sole author)   |
+| Ian Gerodias | All components (sole author)   |
 
 ## Repository layout
 
