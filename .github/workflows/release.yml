@@ -1,0 +1,243 @@
+# Signed release pipeline
+#
+#   git tag -s vX.Y.Z  ->  push  ->  verify-tag  ->  build  ->  release
+#
+# verify-tag : the tag must be a GPG-signed annotated tag whose signer's
+#              fingerprint is listed in vars.TRUSTED_TAG_SIGNER_FPRS.
+# build      : compiles hello (Linux) and hello.exe (Windows) from the exact
+#              commit the verified tag points to. No secrets in this job.
+# release    : computes SHA256SUMS, signs it with the release key
+#              (secrets in the "release" environment), checks the signature
+#              against the public key in keys/, and publishes the release.
+#
+# Required repository settings (see README.md, "One-time setup"):
+#   variables : TRUSTED_TAG_SIGNER_FPRS, RELEASE_SIGNING_KEY_FPR
+#   environment "release" secrets : RELEASE_GPG_PRIVATE_KEY, RELEASE_GPG_PASSPHRASE
+
+name: Signed release
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+
+# Default to no permissions; each job asks for only what it needs.
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  verify-tag:
+    name: Verify tag signature
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      commit: ${{ steps.verify.outputs.commit }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # actions/checkout can leave a lightweight copy of the tag behind, which
+      # drops the signature. Re-fetch the real annotated tag object.
+      - name: Fetch annotated tag object
+        env:
+          TAG: ${{ github.ref_name }}
+        run: git fetch --force --no-tags origin "refs/tags/${TAG}:refs/tags/${TAG}"
+
+      - name: Verify tag against trusted signers
+        id: verify
+        env:
+          TAG: ${{ github.ref_name }}
+          TRUSTED_FPRS: ${{ vars.TRUSTED_TAG_SIGNER_FPRS }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "${TRUSTED_FPRS:-}" ]; then
+            echo "::error::Repository variable TRUSTED_TAG_SIGNER_FPRS is not set"
+            exit 1
+          fi
+
+          if [ "$(git cat-file -t "refs/tags/${TAG}")" != "tag" ]; then
+            echo "::error::${TAG} is a lightweight tag. Releases require a signed annotated tag (git tag -s)."
+            exit 1
+          fi
+
+          # Fresh, empty keyring containing only the trusted developer keys.
+          export GNUPGHOME="$(mktemp -d)"
+          gpg --batch --quiet --import .github/keys/trusted-tag-signers.asc
+
+          echo "--- git verify-tag ---"
+          if ! git verify-tag -v "${TAG}"; then
+            echo "::error::Signature on ${TAG} is missing, invalid, or from an unknown key"
+            exit 1
+          fi
+
+          # The key file above comes from the tagged commit, so on its own it
+          # can't be trusted. Also check that the signing key's primary
+          # fingerprint is one of the pinned fingerprints in the repo variable,
+          # which only repository admins can change.
+          status="$(git verify-tag --raw "${TAG}" 2>&1)"
+          signer="$(printf '%s\n' "$status" | awk '$2 == "VALIDSIG" { print $12; exit }')"
+          echo "Tag signed by primary key: ${signer:-<none>}"
+
+          trusted=no
+          while IFS= read -r fpr; do
+            fpr="$(printf '%s' "$fpr" | tr -d '[:space:]' | tr '[:lower:]' '[:upper:]')"
+            if [ -n "$fpr" ] && [ "$fpr" = "$signer" ]; then trusted=yes; fi
+          done < <(printf '%s\n' "$TRUSTED_FPRS" | tr ',' '\n')
+
+          if [ "$trusted" != yes ]; then
+            echo "::error::Tag signer ${signer:-<none>} is not in TRUSTED_TAG_SIGNER_FPRS"
+            exit 1
+          fi
+
+          commit="$(git rev-parse "refs/tags/${TAG}^{commit}")"
+          echo "Verified ${TAG} -> ${commit}"
+          echo "commit=${commit}" >> "$GITHUB_OUTPUT"
+          echo "### Tag \`${TAG}\` verified" >> "$GITHUB_STEP_SUMMARY"
+          echo "Signer \`${signer}\`, commit \`${commit}\`" >> "$GITHUB_STEP_SUMMARY"
+
+  build:
+    name: Build release artifacts
+    needs: verify-tag
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - name: Check out the verified commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.verify-tag.outputs.commit }}
+          persist-credentials: false
+
+      - name: Install Windows cross-compiler
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq g++-mingw-w64-x86-64
+
+      - name: Build
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          g++ -std=c++17 -O2 -Wall -Wextra -static -s \
+              -DHELLO_VERSION="\"${TAG}\"" -o dist/hello hello.cpp
+          x86_64-w64-mingw32-g++ -std=c++17 -O2 -Wall -Wextra -static -s \
+              -DHELLO_VERSION="\"${TAG}\"" -o dist/hello.exe hello.cpp
+          file dist/hello dist/hello.exe
+          ./dist/hello
+
+      - name: Upload unsigned build
+        uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-build
+          path: |
+            dist/hello
+            dist/hello.exe
+          if-no-files-found: error
+          retention-days: 1
+
+  release:
+    name: Sign and publish release
+    needs: [verify-tag, build]
+    runs-on: ubuntu-24.04
+    # Signing secrets live in this environment. Add protection rules there
+    # (only v* tags may deploy, optional required reviewers).
+    environment: release
+    permissions:
+      contents: write
+    steps:
+      - name: Check out the verified commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.verify-tag.outputs.commit }}
+          persist-credentials: false
+
+      - name: Download build
+        uses: actions/download-artifact@v4
+        with:
+          name: unsigned-build
+          path: dist
+
+      - name: Compute SHA256SUMS
+        working-directory: dist
+        run: |
+          sha256sum hello hello.exe > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Sign SHA256SUMS (detached, ASCII-armored)
+        working-directory: dist
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.RELEASE_GPG_PRIVATE_KEY }}
+          GPG_PASSPHRASE: ${{ secrets.RELEASE_GPG_PASSPHRASE }}
+          SIGNING_FPR: ${{ vars.RELEASE_SIGNING_KEY_FPR }}
+        run: |
+          set -euo pipefail
+          if [ -z "${GPG_PRIVATE_KEY:-}" ] || [ -z "${SIGNING_FPR:-}" ]; then
+            echo "::error::Release signing key secret or RELEASE_SIGNING_KEY_FPR variable is missing"
+            exit 1
+          fi
+
+          # Temporary keyring that exists only for this step.
+          export GNUPGHOME="$(mktemp -d)"
+          trap 'gpgconf --kill gpg-agent || true; rm -rf "$GNUPGHOME"' EXIT
+
+          printf '%s\n' "$GPG_PRIVATE_KEY" | gpg --batch --quiet --import
+          printf '%s' "${GPG_PASSPHRASE:-}" | gpg --batch --yes \
+              --pinentry-mode loopback --passphrase-fd 0 \
+              --local-user "$SIGNING_FPR" \
+              --armor --detach-sign --output SHA256SUMS.asc SHA256SUMS
+          cat SHA256SUMS.asc
+
+      # Check the signature the same way a user will: against the public key
+      # published in the repo, in a keyring that holds nothing else.
+      - name: Verify signature against published public key
+        env:
+          SIGNING_FPR: ${{ vars.RELEASE_SIGNING_KEY_FPR }}
+        run: |
+          set -euo pipefail
+          export GNUPGHOME="$(mktemp -d)"
+          gpg --batch --quiet --import keys/release-signing-key.asc
+          status="$(gpg --batch --status-fd 1 --verify dist/SHA256SUMS.asc dist/SHA256SUMS 2>/dev/null)"
+          signer="$(printf '%s\n' "$status" | awk '$2 == "VALIDSIG" { print $12; exit }')"
+          expected="$(printf '%s' "$SIGNING_FPR" | tr -d '[:space:]' | tr '[:lower:]' '[:upper:]')"
+          if [ "$signer" != "$expected" ]; then
+            echo "::error::SHA256SUMS.asc signer ${signer:-<none>} does not match ${expected}"
+            exit 1
+          fi
+          (cd dist && sha256sum -c SHA256SUMS)
+
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+          SIGNING_FPR: ${{ vars.RELEASE_SIGNING_KEY_FPR }}
+        run: |
+          set -euo pipefail
+          cat > notes.md <<EOF
+          Release ${TAG}, built by GitHub Actions from signed tag \`${TAG}\`.
+
+          ### Verify your download
+
+          Release signing key fingerprint: \`${SIGNING_FPR}\`
+
+          \`\`\`bash
+          gpg --import release-signing-key.asc     # from keys/ in this repo
+          gpg --verify SHA256SUMS.asc SHA256SUMS   # must say "Good signature" from the key above
+          sha256sum -c --ignore-missing SHA256SUMS # must say "OK" for the file you downloaded
+          \`\`\`
+          EOF
+          gh release create "$TAG" \
+              dist/hello dist/hello.exe dist/SHA256SUMS dist/SHA256SUMS.asc \
+              --verify-tag --title "$TAG" --notes-file notes.md

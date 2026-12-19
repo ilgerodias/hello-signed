@@ -1,0 +1,14 @@
+# Build outputs
+/hello
+/hello.exe
+/dist/
+
+# Never commit private key material
+*.key
+*secret*.asc
+*private*.asc
+*.gpg
+.gnupg/
+
+# Course handout (keep out of the public repo)
+/CPSC 352 - Final Project.docx
