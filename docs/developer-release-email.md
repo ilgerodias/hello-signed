@@ -71,4 +71,4 @@ sha256sum -c --ignore-missing SHA256SUMS      # "hello: OK"
 ```
 
 Thanks,
-John Doe
+Ian Gerodias
