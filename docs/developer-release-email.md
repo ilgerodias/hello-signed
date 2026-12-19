@@ -3,7 +3,7 @@
 
 Hi all,
 
-Our GitHub repository, `OWNER/REPO`, now publishes releases automatically. Each release is signed. A release is built only when someone pushes a **GPG-signed version tag**, and the signer must be on our list of trusted developers. Below are the steps.
+Our GitHub repository, `ilgerodias/hello-signed` (https://github.com/ilgerodias/hello-signed), now publishes releases automatically. Each release is signed. A release is built only when someone pushes a **GPG-signed version tag**, and the signer must be on our list of trusted developers. Below are the steps.
 
 ---
 
@@ -63,7 +63,7 @@ Our GitHub repository, `OWNER/REPO`, now publishes releases automatically. Each 
 
 ### Telling users how to verify a download
 
-Every release's notes include these steps. The release key fingerprint is `RELEASE_KEY_FINGERPRINT`.
+Every release's notes include these steps. The release key fingerprint is `980208D173DE1E054342809D5C62D2C325B608E4`.
 ```bash
 gpg --import release-signing-key.asc          # from keys/ in the repo
 gpg --verify SHA256SUMS.asc SHA256SUMS        # "Good signature" from the fingerprint above
@@ -71,4 +71,4 @@ sha256sum -c --ignore-missing SHA256SUMS      # "hello: OK"
 ```
 
 Thanks,
-MAINTAINER NAME
+John Doe

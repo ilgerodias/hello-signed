@@ -6,11 +6,9 @@ A tiny C++ program, plus a GitHub Actions workflow that publishes a release only
 
 ## Team
 
-| Name | Contributions |
-| ---- | ------------- |
-| TODO | TODO          |
-| TODO | TODO          |
-| TODO | TODO          |
+| Name     | Contributions                  |
+| -------- | ------------------------------ |
+| John Doe | All components (sole author)   |
 
 ## Repository layout
 
